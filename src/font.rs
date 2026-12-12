@@ -6,6 +6,7 @@ use crate::table::{load_gsub, TableKern};
 use crate::unicode;
 use crate::FontResult;
 use crate::{HashMap, HashSet};
+use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::*;
@@ -13,6 +14,8 @@ use core::hash::{Hash, Hasher};
 use core::mem;
 use core::num::NonZeroU16;
 use core::ops::Deref;
+#[cfg(feature = "std")]
+use std::sync::{Arc, OnceLock};
 use ttf_parser::{Face, FaceParsingError, GlyphId, Tag};
 
 #[cfg(feature = "parallel")]
@@ -184,12 +187,44 @@ impl Default for FontSettings {
     }
 }
 
-/// Represents a font. Fonts are immutable after creation and owns its own copy of the font data.
+#[derive(Clone)]
+enum GlyphStorage {
+    Ready(Vec<Glyph>),
+    #[cfg(feature = "std")]
+    Deferred(Arc<DeferredGlyphs>),
+}
+
+#[cfg(feature = "std")]
+struct DeferredGlyphs {
+    bytes: Vec<u8>,
+    // Only mapped indices have a slot. Unmapped indices must still return
+    // empty geometry, even when the font file contains a physical outline.
+    slots: Vec<Option<OnceLock<Box<Glyph>>>>,
+    empty: Glyph,
+}
+
+fn generate_glyph(face: &Face, index: u16, scale: f32) -> Glyph {
+    let mut glyph = Glyph::default();
+    let glyph_id = GlyphId(index);
+    if let Some(advance_width) = face.glyph_hor_advance(glyph_id) {
+        glyph.advance_width = advance_width as f32;
+    }
+    if let Some(advance_height) = face.glyph_ver_advance(glyph_id) {
+        glyph.advance_height = advance_height as f32;
+    }
+
+    let mut geometry = Geometry::new(scale, face.units_per_em() as f32);
+    face.outline_glyph(glyph_id, &mut geometry);
+    geometry.finalize(&mut glyph);
+    glyph
+}
+
+/// Represents a font. Fonts are immutable after creation and own their font data.
 #[derive(Clone)]
 pub struct Font {
     name: Option<String>,
     units_per_em: f32,
-    glyphs: Vec<Glyph>,
+    glyphs: GlyphStorage,
     char_to_glyph: HashMap<char, NonZeroU16>,
     horizontal_line_metrics: Option<LineMetrics>,
     horizontal_kern: Option<HashMap<u32, i16>>,
@@ -240,6 +275,18 @@ fn convert_name(face: &Face) -> Option<String> {
 impl Font {
     /// Constructs a font from an array of bytes.
     pub fn from_bytes<Data: Deref<Target = [u8]>>(data: Data, settings: FontSettings) -> FontResult<Font> {
+        Self::parse(Cow::Borrowed(&data), settings)
+    }
+
+    /// Retain the original file and compile each mapped outline on first access.
+    /// The font index, line metrics, kerning and cmap are validated and loaded up front.
+    /// Clones share the file and the thread-safe, per-glyph geometry cache.
+    #[cfg(feature = "std")]
+    pub fn from_bytes_lazy(data: Vec<u8>, settings: FontSettings) -> FontResult<Font> {
+        Self::parse(Cow::Owned(data), settings)
+    }
+
+    fn parse(data: Cow<'_, [u8]>, settings: FontSettings) -> FontResult<Font> {
         let hash = crate::hash::hash(&data);
 
         let face = match Face::parse(&data, settings.collection_index) {
@@ -280,43 +327,8 @@ impl Font {
 
         let units_per_em = face.units_per_em() as f32;
 
-        // Parse and store all unique codepoints.
-        let mut glyphs: Vec<Glyph> = vec::from_elem(Glyph::default(), glyph_count as usize);
-
-        let generate_glyph = |index: u16| -> Result<Glyph, &'static str> {
-            if index >= glyph_count {
-                return Err("Attempted to map a codepoint out of bounds.");
-            }
-
-            let mut glyph = Glyph::default();
-            let glyph_id = GlyphId(index);
-            if let Some(advance_width) = face.glyph_hor_advance(glyph_id) {
-                glyph.advance_width = advance_width as f32;
-            }
-            if let Some(advance_height) = face.glyph_ver_advance(glyph_id) {
-                glyph.advance_height = advance_height as f32;
-            }
-
-            let mut geometry = Geometry::new(settings.scale, units_per_em);
-            face.outline_glyph(glyph_id, &mut geometry);
-            geometry.finalize(&mut glyph);
-            Ok(glyph)
-        };
-
-        #[cfg(not(feature = "parallel"))]
-        for index in indices_to_load {
-            glyphs[index as usize] = generate_glyph(index)?;
-        }
-
-        #[cfg(feature = "parallel")]
-        {
-            let generated: Vec<(u16, Glyph)> = indices_to_load
-                .into_par_iter()
-                .map(|index| Ok((index, generate_glyph(index)?)))
-                .collect::<Result<_, _>>()?;
-            for (index, glyph) in generated {
-                glyphs[index as usize] = glyph;
-            }
+        if indices_to_load.iter().any(|&index| index >= glyph_count) {
+            return Err("Attempted to map a codepoint out of bounds.");
         }
 
         // New line metrics.
@@ -332,6 +344,40 @@ impl Font {
             None
         };
 
+        let glyphs = match data {
+            #[cfg(feature = "std")]
+            Cow::Owned(bytes) => {
+                let mut slots = vec::from_elem(None, glyph_count as usize);
+                for index in indices_to_load {
+                    slots[index as usize] = Some(OnceLock::new());
+                }
+                GlyphStorage::Deferred(Arc::new(DeferredGlyphs {
+                    bytes,
+                    slots,
+                    empty: Glyph::default(),
+                }))
+            }
+            _ => {
+                let mut glyphs = vec::from_elem(Glyph::default(), glyph_count as usize);
+                #[cfg(not(feature = "parallel"))]
+                for index in indices_to_load {
+                    glyphs[index as usize] = generate_glyph(&face, index, settings.scale);
+                }
+
+                #[cfg(feature = "parallel")]
+                {
+                    let generated: Vec<_> = indices_to_load
+                        .into_par_iter()
+                        .map(|index| (index, generate_glyph(&face, index, settings.scale)))
+                        .collect();
+                    for (index, glyph) in generated {
+                        glyphs[index as usize] = glyph;
+                    }
+                }
+                GlyphStorage::Ready(glyphs)
+            }
+        };
+
         Ok(Font {
             name,
             glyphs,
@@ -343,6 +389,23 @@ impl Font {
             settings,
             hash,
         })
+    }
+
+    fn glyph(&self, index: u16) -> &Glyph {
+        match &self.glyphs {
+            GlyphStorage::Ready(glyphs) => &glyphs[index as usize],
+            #[cfg(feature = "std")]
+            GlyphStorage::Deferred(cache) => match &cache.slots[index as usize] {
+                None => &cache.empty,
+                Some(slot) => slot.get_or_init(|| {
+                    // The immutable bytes and collection index were already
+                    // parsed successfully. A transient Face avoids self-references.
+                    let face = Face::parse(&cache.bytes, self.settings.collection_index)
+                        .expect("previously validated font");
+                    Box::new(generate_glyph(&face, index, self.settings.scale))
+                }),
+            },
+        }
     }
 
     /// Returns the font's face name if it has one. It is from `Name ID 4` (Full Name) in the name table.
@@ -462,7 +525,7 @@ impl Font {
     ///
     /// * `Metrics` - Sizing and positioning metadata for the glyph.
     pub fn metrics_indexed(&self, index: u16, px: f32) -> Metrics {
-        let glyph = &self.glyphs[index as usize];
+        let glyph = self.glyph(index);
         let scale = self.scale_factor(px);
         let (metrics, _, _) = self.metrics_raw(scale, glyph, 0.0);
         metrics
@@ -586,7 +649,7 @@ impl Font {
         if px <= 0.0 {
             return (Metrics::default(), Vec::new());
         }
-        let glyph = &self.glyphs[index as usize];
+        let glyph = self.glyph(index);
         let scale = self.scale_factor(px);
         let (metrics, offset_x, offset_y) = self.metrics_raw(scale, glyph, 0.0);
         let mut canvas = Raster::new(metrics.width, metrics.height);
@@ -614,7 +677,7 @@ impl Font {
         if px <= 0.0 {
             return (Metrics::default(), Vec::new());
         }
-        let glyph = &self.glyphs[index as usize];
+        let glyph = self.glyph(index);
         let scale = self.scale_factor(px);
         let (metrics, offset_x, offset_y) = self.metrics_raw(scale, glyph, 0.0);
         let mut canvas = Raster::new(metrics.width * 3, metrics.height);
@@ -638,6 +701,10 @@ impl Font {
 
     /// Gets the total glyphs in the font.
     pub fn glyph_count(&self) -> u16 {
-        self.glyphs.len() as u16
+        match &self.glyphs {
+            GlyphStorage::Ready(glyphs) => glyphs.len() as u16,
+            #[cfg(feature = "std")]
+            GlyphStorage::Deferred(cache) => cache.slots.len() as u16,
+        }
     }
 }
